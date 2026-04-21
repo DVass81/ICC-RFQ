@@ -18,13 +18,19 @@ import requests
 import streamlit as st
 
 
-st.set_page_config(page_title="RFQ Builder", page_icon="RFQ", layout="wide")
+st.set_page_config(
+    page_title="RFQ Builder",
+    page_icon="RFQ",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 APP_DIR = Path(__file__).parent
 DATA_DIR = APP_DIR / "data"
 SUPPLIERS_PATH = DATA_DIR / "suppliers.json"
 RFQ_HISTORY_PATH = DATA_DIR / "rfq_history.json"
 ERP_LOOKUP_PATH = DATA_DIR / "erp_lookup.json"
+SOURCING_MEMORY_PATH = DATA_DIR / "sourcing_memory.json"
 GRAPH_SCOPES = ["Mail.Read", "offline_access", "openid", "profile"]
 
 
@@ -66,6 +72,20 @@ def load_erp_lookup() -> list[dict]:
 
 def save_erp_lookup(records: list[dict]) -> None:
     save_json_list(ERP_LOOKUP_PATH, records)
+
+
+def load_sourcing_memory() -> list[dict]:
+    return load_json_list(SOURCING_MEMORY_PATH)
+
+
+def save_sourcing_memory(records: list[dict]) -> None:
+    save_json_list(SOURCING_MEMORY_PATH, records)
+
+
+def load_part_knowledge() -> list[dict]:
+    combined = load_sourcing_memory()
+    combined.extend(load_erp_lookup())
+    return combined
 
 
 def sanitize_text(value: object) -> str:
@@ -1065,6 +1085,12 @@ def coerce_erp_lookup_record(raw_record: dict) -> dict | None:
             or raw_record.get("approved")
         )
         or "Approved",
+        "preferred_vendor": sanitize_text(
+            raw_record.get("preferred_vendor")
+            or raw_record.get("preferred")
+            or raw_record.get("preferred_flag")
+        )
+        or ("Yes" if normalize_text_key(raw_record.get("status")) == "preferred" else "No"),
         "lead_time": sanitize_text(
             raw_record.get("lead_time")
             or raw_record.get("lead time")
@@ -1078,6 +1104,16 @@ def coerce_erp_lookup_record(raw_record: dict) -> dict | None:
         ),
         "uom": sanitize_text(raw_record.get("uom") or raw_record.get("unit_of_measure")),
         "notes": sanitize_text(raw_record.get("notes") or raw_record.get("comments")),
+        "quote_notes": sanitize_text(
+            raw_record.get("quote_notes")
+            or raw_record.get("quote note")
+            or raw_record.get("buyer_notes")
+        ),
+        "award_reason": sanitize_text(
+            raw_record.get("award_reason")
+            or raw_record.get("award reason")
+            or raw_record.get("why_awarded")
+        ),
         "source": sanitize_text(raw_record.get("source")) or "ERP import",
         "updated_at": sanitize_text(raw_record.get("updated_at"))
         or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1121,6 +1157,54 @@ def merge_erp_lookup_records(
     return existing_records, added, updated
 
 
+def merge_sourcing_record(existing_records: list[dict], new_record: dict) -> None:
+    merged, _, _ = merge_erp_lookup_records(existing_records, [new_record])
+    existing_records[:] = merged
+
+
+def upsert_sourcing_memory_from_award(history_item: dict, award_reason: str, awarded: bool) -> None:
+    record = coerce_erp_lookup_record(
+        {
+            "part_number": history_item.get("part_number"),
+            "revision": history_item.get("revision"),
+            "description": history_item.get("description"),
+            "vendor_name": history_item.get("supplier_name"),
+            "vendor_email": history_item.get("supplier_email"),
+            "status": "Preferred" if awarded else "Conditional",
+            "preferred_vendor": "Yes" if awarded else "No",
+            "lead_time": history_item.get("lead_time"),
+            "last_price": history_item.get("quoted_price"),
+            "notes": history_item.get("notes"),
+            "quote_notes": f"RFQ {history_item.get('rfq_number', '')} | status {history_item.get('quote_status', '')}",
+            "award_reason": award_reason,
+            "source": "RFQ history writeback",
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    )
+    if not record:
+        return
+    local_records = load_sourcing_memory()
+    merge_sourcing_record(local_records, record)
+    save_sourcing_memory(local_records)
+
+
+def compute_vendor_scorecard(record: dict, history: list[dict]) -> dict[str, int]:
+    vendor_name = normalize_text_key(record.get("vendor_name"))
+    vendor_history = [
+        item for item in history if normalize_text_key(item.get("supplier_name")) == vendor_name
+    ]
+    quality = 4 if normalize_text_key(record.get("preferred_vendor")) == "yes" else 3
+    responsiveness = 2 + min(len(vendor_history), 3)
+    on_time = 4 if sanitize_text(record.get("lead_time")) else 3
+    price = 4 if sanitize_text(record.get("last_price")) else 3
+    return {
+        "quality": quality,
+        "responsiveness": responsiveness,
+        "on_time": on_time,
+        "price": price,
+    }
+
+
 def filter_erp_lookup_records(
     records: list[dict],
     search_text: str,
@@ -1156,6 +1240,7 @@ def erp_lookup_table_rows(records: list[dict]) -> list[dict]:
             "Rev": record.get("revision", ""),
             "Description": record.get("description", ""),
             "Vendor": record.get("vendor_name", ""),
+            "Preferred": record.get("preferred_vendor", "No"),
             "Vendor Code": record.get("vendor_code", ""),
             "Status": record.get("status", ""),
             "Lead Time": record.get("lead_time", ""),
@@ -1222,10 +1307,282 @@ def build_supplier_summary_rows(suppliers: list[dict], selected_subcategory: str
     return rows
 
 
+def supplier_option_key(supplier: dict) -> str:
+    return f"{supplier.get('name', '')}::{supplier.get('email', '')}"
+
+
+def find_history_for_part(history: list[dict], part_number: str) -> list[dict]:
+    needle = normalize_text_key(part_number)
+    if not needle:
+        return []
+    return [item for item in history if normalize_text_key(item.get("part_number")) == needle]
+
+
+def find_erp_records_for_part(records: list[dict], part_number: str) -> list[dict]:
+    needle = normalize_text_key(part_number)
+    if not needle:
+        return []
+    return [record for record in records if normalize_text_key(record.get("part_number")) == needle]
+
+
+def build_quote_comparison_rows(
+    part_number: str, history: list[dict], erp_records: list[dict]
+) -> list[dict]:
+    rows: list[dict] = []
+    for item in find_history_for_part(history, part_number):
+        rows.append(
+            {
+                "Vendor": item.get("supplier_name", ""),
+                "Source": "RFQ History",
+                "Status": item.get("quote_status", ""),
+                "Price": item.get("quoted_price", "") or "Pending",
+                "Lead Time": item.get("lead_time", "") or "Pending",
+                "Updated": item.get("saved_at", ""),
+                "Buyer Notes": item.get("notes", ""),
+            }
+        )
+    for record in find_erp_records_for_part(erp_records, part_number):
+        rows.append(
+            {
+                "Vendor": record.get("vendor_name", ""),
+                "Source": "Sourcing Memory",
+                "Status": record.get("status", ""),
+                "Price": record.get("last_price", "") or "Not listed",
+                "Lead Time": record.get("lead_time", "") or "Not listed",
+                "Updated": record.get("updated_at", ""),
+                "Buyer Notes": record.get("quote_notes", "") or record.get("notes", ""),
+            }
+        )
+
+    rows.sort(key=lambda row: (row["Vendor"].lower(), row["Source"]))
+    return rows
+
+
+def build_vendor_recommendations(
+    part_number: str,
+    matching_suppliers: list[dict],
+    history: list[dict],
+    erp_records: list[dict],
+    selected_subcategory: str,
+) -> list[dict]:
+    part_history = find_history_for_part(history, part_number)
+    part_erp = find_erp_records_for_part(erp_records, part_number)
+    recommendations = []
+
+    for supplier in matching_suppliers:
+        score = supplier_match_score(supplier, selected_subcategory)
+        reasons: list[str] = []
+        supplier_name_key = normalize_text_key(supplier.get("name"))
+
+        history_matches = [
+            item
+            for item in part_history
+            if normalize_text_key(item.get("supplier_name")) == supplier_name_key
+        ]
+        erp_matches = [
+            record
+            for record in part_erp
+            if normalize_text_key(record.get("vendor_name")) == supplier_name_key
+        ]
+
+        if history_matches:
+            score += 5
+            reasons.append(f"{len(history_matches)} prior RFQ record(s)")
+            if any(item.get("quote_status") == "Quoted" for item in history_matches):
+                score += 2
+                reasons.append("Quoted this part before")
+
+        if erp_matches:
+            score += 6
+            reasons.append(f"{len(erp_matches)} sourcing memory match(es)")
+            if any(normalize_text_key(record.get("status")) in {"approved", "preferred"} for record in erp_matches):
+                score += 2
+                reasons.append("Preferred or approved in sourcing memory")
+            if any(normalize_text_key(record.get("preferred_vendor")) == "yes" for record in erp_matches):
+                score += 2
+                reasons.append("Marked as a preferred vendor")
+
+        if supplier.get("location"):
+            reasons.append(supplier.get("location"))
+
+        recommendations.append(
+            {
+                "supplier": supplier,
+                "score": score,
+                "reasons": reasons or ["Capability and contact match"],
+                "history_matches": history_matches,
+                "erp_matches": erp_matches,
+            }
+        )
+
+    recommendations.sort(
+        key=lambda item: (-item["score"], item["supplier"].get("name", "").lower())
+    )
+    return recommendations
+
+
+def build_recent_rfq_rows(history: list[dict], limit: int = 5) -> list[dict]:
+    return [
+        {
+            "RFQ": item.get("rfq_number", ""),
+            "Part": item.get("part_number", ""),
+            "Supplier": item.get("supplier_name", ""),
+            "Status": item.get("quote_status", ""),
+            "Saved": item.get("saved_at", ""),
+        }
+        for item in history[:limit]
+    ]
+
+
+def build_follow_up_rows(history: list[dict], limit: int = 5) -> list[dict]:
+    follow_ups = [
+        item
+        for item in history
+        if item.get("quote_status") in {"Drafted", "Sent"}
+    ]
+    follow_ups.sort(key=lambda item: item.get("follow_up_date", ""))
+    return [
+        {
+            "Follow Up": item.get("follow_up_date", ""),
+            "RFQ": item.get("rfq_number", ""),
+            "Part": item.get("part_number", ""),
+            "Supplier": item.get("supplier_name", ""),
+            "Status": item.get("quote_status", ""),
+        }
+        for item in follow_ups[:limit]
+    ]
+
+
+def render_step_cards(selected_supplier: dict | None, readiness_issues: list[str], has_draft: bool) -> None:
+    step_col1, step_col2, step_col3 = st.columns(3)
+    cards = [
+        (
+            "1. Find Supplier",
+            selected_supplier.get("name", "Waiting for selection") if selected_supplier else "Waiting for selection",
+            "done" if selected_supplier else "active",
+        ),
+        (
+            "2. Build Request",
+            "Ready to draft" if not readiness_issues else f"{len(readiness_issues)} item(s) to tighten",
+            "done" if not readiness_issues else "active",
+        ),
+        (
+            "3. Review and Send",
+            "Draft ready" if has_draft else "Generate the draft to continue",
+            "done" if has_draft else "pending",
+        ),
+    ]
+    for col, (title, text, status) in zip((step_col1, step_col2, step_col3), cards):
+        col.markdown(
+            f"""
+            <div class="step-card {status}">
+                <div class="step-title">{title}</div>
+                <div class="step-text">{text}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_dashboard_section(suppliers: list[dict], history: list[dict], erp_records: list[dict]) -> None:
+    open_rfq_count = len([item for item in history if item.get("quote_status") in {"Drafted", "Sent"}])
+    preferred_vendor_count = len(
+        [
+            record
+            for record in erp_records
+            if normalize_text_key(record.get("status")) in {"approved", "preferred"}
+        ]
+    )
+
+    summary_cols = st.columns(4)
+    summary_cards = [
+        (open_rfq_count, "Open RFQs"),
+        (len(build_follow_up_rows(history, 999)), "Awaiting Follow-Up"),
+        (len([item for item in history if item.get("quote_status") == "Quoted"]), "Quoted"),
+        (preferred_vendor_count, "Preferred Vendors"),
+    ]
+    for col, (value, label) in zip(summary_cols, summary_cards):
+        col.markdown(
+            f'<div class="mini-card"><strong>{value}</strong><br>{label}</div>',
+            unsafe_allow_html=True,
+        )
+
+    recent_col, follow_col = st.columns(2)
+    with recent_col:
+        st.markdown("#### Recent RFQs")
+        recent_rows = build_recent_rfq_rows(history)
+        if recent_rows:
+            st.dataframe(recent_rows, use_container_width=True, hide_index=True)
+        else:
+            st.info("No saved RFQs yet.")
+    with follow_col:
+        st.markdown("#### Needs Follow-Up")
+        follow_rows = build_follow_up_rows(history)
+        if follow_rows:
+            st.dataframe(follow_rows, use_container_width=True, hide_index=True)
+        else:
+            st.info("Nothing is waiting on follow-up right now.")
+
+
+def render_command_panel(
+    selected_supplier: dict,
+    selected_type: str,
+    selected_subcategory: str,
+    rough_stock_summary: str,
+    current_record: dict,
+    quote_rows: list[dict],
+) -> None:
+    readiness_issues = validate_rfq_inputs(current_record) if current_record else []
+    readiness_score = max(0, 100 - (len(readiness_issues) * 12))
+    st.markdown(
+        """
+        <div class="summary-panel">
+            <div class="summary-title">RFQ Command Panel</div>
+            <div class="summary-text">Live build summary for the selected part, supplier, and send path.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    metric_col1, metric_col2 = st.columns(2)
+    metric_col1.metric("Readiness", f"{readiness_score}%")
+    metric_col2.metric("Attachment Count", len(attachment_lines(current_record)) if current_record else 0)
+    st.write(f"**Supplier lane:** {selected_type.title()} / {selected_subcategory}")
+    st.write(f"**Selected supplier:** {selected_supplier.get('name', 'Not selected')}")
+    st.write(f"**Part number:** {current_record.get('part_number', st.session_state.get('part_number', ''))}")
+    st.write(f"**Need by:** {current_record.get('needed_by', st.session_state.get('needed_by', ''))}")
+    st.write(f"**Requestor:** {current_record.get('requestor_name', st.session_state.get('requestor_name', ''))}")
+    if rough_stock_summary:
+        st.caption(rough_stock_summary)
+    if readiness_issues:
+        st.markdown("#### Tighten Before Sending")
+        for issue in readiness_issues:
+            st.write(f"- {issue}")
+    if quote_rows:
+        st.markdown("#### Part Snapshot")
+        st.caption(f"{len(quote_rows)} sourcing/history record(s) found for this part.")
+
+
+def render_sourcing_strategy_card() -> None:
+    st.markdown(
+        """
+        <div class="helper-card">
+            <h4>No ERP Plan</h4>
+            <div>This build no longer needs live ERP access to stay useful. Keep part knowledge in local sourcing memory, reuse RFQ history, and compare shortlists from supplier capabilities plus prior quote results.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def inject_styles() -> None:
     st.markdown(
         """
         <style>
+            .block-container {
+                max-width: 1180px;
+                padding-top: 1.25rem;
+                padding-bottom: 2.25rem;
+            }
             .stApp {
                 background:
                     radial-gradient(circle at top right, rgba(15, 118, 110, 0.10), transparent 28%),
@@ -1261,8 +1618,176 @@ def inject_styles() -> None:
                 padding: 0.95rem 1rem;
                 margin-top: 0.75rem;
             }
+            .section-ribbon {
+                background: linear-gradient(90deg, rgba(18,54,75,0.96), rgba(15,118,110,0.92));
+                color: white;
+                border-radius: 16px;
+                padding: 0.85rem 1rem;
+                margin: 0.5rem 0 0.9rem 0;
+                box-shadow: 0 14px 30px rgba(18, 54, 75, 0.14);
+            }
+            .section-ribbon h3 {
+                margin: 0;
+                font-size: 1.05rem;
+            }
+            .section-ribbon p {
+                margin: 0.2rem 0 0 0;
+                color: #dff4ef;
+                font-size: 0.93rem;
+            }
+            .step-card,
+            .supplier-card,
+            .summary-panel {
+                background: rgba(255,255,255,0.94);
+                border: 1px solid #d7e0e7;
+                border-radius: 18px;
+                padding: 1rem 1.05rem;
+                margin-bottom: 0.8rem;
+                box-shadow: 0 10px 26px rgba(18, 54, 75, 0.08);
+            }
+            .step-card.done {
+                border-left: 6px solid #0f766e;
+            }
+            .step-card.active {
+                border-left: 6px solid #d97706;
+            }
+            .step-card.pending {
+                border-left: 6px solid #94a3b8;
+            }
+            .step-title,
+            .summary-title {
+                font-weight: 700;
+                color: #12364b;
+                margin-bottom: 0.2rem;
+            }
+            .step-text,
+            .summary-text {
+                color: #4a6575;
+                font-size: 0.95rem;
+            }
+            .supplier-card h4 {
+                margin: 0 0 0.3rem 0;
+                color: #12364b;
+            }
+            .history-card,
+            .memory-card {
+                background: rgba(255,255,255,0.94);
+                border: 1px solid #d7e0e7;
+                border-radius: 18px;
+                padding: 1rem 1.05rem;
+                margin-bottom: 0.8rem;
+                box-shadow: 0 10px 26px rgba(18, 54, 75, 0.08);
+            }
+            .card-title {
+                margin: 0 0 0.2rem 0;
+                color: #12364b;
+                font-weight: 700;
+            }
+            .card-subtitle {
+                color: #4a6575;
+                font-size: 0.92rem;
+                margin-bottom: 0.35rem;
+            }
+            .status-chip {
+                display: inline-block;
+                padding: 0.22rem 0.55rem;
+                margin: 0 0.35rem 0.35rem 0;
+                border-radius: 999px;
+                font-size: 0.78rem;
+                font-weight: 700;
+                background: #e8eff4;
+                color: #12364b;
+            }
+            .supplier-meta {
+                color: #4a6575;
+                font-size: 0.92rem;
+                margin-bottom: 0.35rem;
+            }
+            .supplier-reasons {
+                color: #355264;
+                font-size: 0.92rem;
+            }
+            .badge-row {
+                margin-top: 0.35rem;
+            }
+            .info-badge {
+                display: inline-block;
+                padding: 0.22rem 0.55rem;
+                margin: 0 0.35rem 0.35rem 0;
+                border-radius: 999px;
+                font-size: 0.78rem;
+                font-weight: 600;
+                background: #e1f3ef;
+                color: #0f766e;
+            }
             .helper-card h4 {
                 margin: 0 0 0.35rem 0;
+            }
+            .phone-card {
+                background: rgba(255, 255, 255, 0.95);
+                border: 1px solid #d7e0e7;
+                border-left: 5px solid #0f766e;
+                border-radius: 18px;
+                padding: 1rem 1.1rem;
+                margin: 0 0 1rem 0;
+                box-shadow: 0 10px 26px rgba(18, 54, 75, 0.08);
+            }
+            .phone-card h4 {
+                margin: 0 0 0.35rem 0;
+                color: #12364b;
+            }
+            .phone-card p,
+            .phone-card li {
+                margin: 0;
+                color: #355264;
+            }
+            .phone-card ul {
+                margin: 0.45rem 0 0 1rem;
+                padding: 0;
+            }
+            @media (max-width: 900px) {
+                .block-container {
+                    padding-left: 0.85rem;
+                    padding-right: 0.85rem;
+                    padding-top: 0.9rem;
+                }
+                .hero-card {
+                    padding: 1rem;
+                    border-radius: 16px;
+                }
+                .hero-card h1 {
+                    font-size: 1.55rem;
+                }
+                div[data-testid="stHorizontalBlock"] {
+                    gap: 0.7rem;
+                    flex-wrap: wrap;
+                }
+                div[data-testid="column"] {
+                    min-width: 100% !important;
+                    flex: 1 1 100% !important;
+                }
+                .stButton > button,
+                .stDownloadButton > button {
+                    width: 100%;
+                }
+                div[data-baseweb="tab-list"] {
+                    gap: 0.35rem;
+                    flex-wrap: wrap;
+                }
+                div[data-baseweb="tab"] {
+                    padding-left: 0.7rem;
+                    padding-right: 0.7rem;
+                }
+            }
+            .stButton > button,
+            .stDownloadButton > button {
+                border-radius: 12px;
+                border: 1px solid #c8d6df;
+                box-shadow: 0 6px 16px rgba(18, 54, 75, 0.08);
+            }
+            div[data-baseweb="tab"] {
+                border-radius: 12px 12px 0 0;
+                background: rgba(255,255,255,0.75);
             }
         </style>
         """,
@@ -1270,7 +1795,7 @@ def inject_styles() -> None:
     )
 
 
-def render_hero(suppliers: list[dict], history: list[dict]) -> None:
+def render_hero(suppliers: list[dict], history: list[dict], erp_records: list[dict]) -> None:
     material_count = len([supplier for supplier in suppliers if supplier.get("type") == "materials"])
     service_count = len([supplier for supplier in suppliers if supplier.get("type") == "services"])
     quoted_count = len([item for item in history if item.get("quote_status") == "Quoted"])
@@ -1295,6 +1820,23 @@ def render_hero(suppliers: list[dict], history: list[dict]) -> None:
             f'<div class="mini-card"><strong>{value}</strong><br>{label}</div>',
             unsafe_allow_html=True,
         )
+    render_dashboard_section(suppliers, history, erp_records)
+
+
+def render_phone_app_card() -> None:
+    st.markdown(
+        """
+        <div class="phone-card">
+            <h4>Phone App Mode</h4>
+            <p>This build now works as a mobile-friendly web app. After you deploy it, open it on your phone browser and use <strong>Add to Home Screen</strong> to launch it like an app.</p>
+            <ul>
+                <li>Best phone workflows: build RFQs, search ERP history, review saved quotes, and use mail links.</li>
+                <li>Desktop-only actions such as Outlook COM automation and legacy Excel import stay available on Windows.</li>
+            </ul>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def initialize_state() -> None:
@@ -1321,6 +1863,7 @@ def initialize_state() -> None:
         "attach_spec_sheet": False,
         "attach_photos": False,
         "attach_terms": False,
+        "selected_supplier_key": "",
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -1560,6 +2103,19 @@ def render_rfq_history() -> None:
     selected_label = st.selectbox("Select saved RFQ", labels)
     selected_item = filtered[labels.index(selected_label)]
 
+    st.markdown(
+        f"""
+        <div class="history-card">
+            <div class="card-title">{selected_item.get('rfq_number', '')} | {selected_item.get('supplier_name', '')}</div>
+            <div class="card-subtitle">Part {selected_item.get('part_number', '')} Rev {selected_item.get('revision', '') or '-'} | Saved {selected_item.get('saved_at', '')}</div>
+            <span class="status-chip">{selected_item.get('quote_status', 'Drafted')}</span>
+            <span class="status-chip">Price {selected_item.get('quoted_price', '') or 'Pending'}</span>
+            <span class="status-chip">Lead {selected_item.get('lead_time', '') or 'Pending'}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     action_col1, action_col2 = st.columns([1.15, 1.25])
 
     with action_col1:
@@ -1597,6 +2153,12 @@ def render_rfq_history() -> None:
             value=selected_item.get("lead_time", ""),
             key=f"lead_{selected_item['id']}",
         )
+        award_reason = st.text_area(
+            "Award / no-award reason",
+            value=selected_item.get("award_reason", ""),
+            key=f"award_reason_{selected_item['id']}",
+            height=80,
+        )
         if st.button("Save Status Update"):
             all_history = load_rfq_history()
             for item in all_history:
@@ -1605,21 +2167,31 @@ def render_rfq_history() -> None:
                     item["follow_up_date"] = follow_up_date
                     item["quoted_price"] = quoted_price
                     item["lead_time"] = lead_time
+                    item["award_reason"] = award_reason
                     break
             save_rfq_history(all_history)
+            if new_status in {"Quoted", "Closed"}:
+                for item in all_history:
+                    if item.get("id") == selected_item.get("id"):
+                        upsert_sourcing_memory_from_award(
+                            item,
+                            award_reason,
+                            awarded=bool(award_reason.strip()),
+                        )
+                        break
             st.success("RFQ history updated.")
 
 
 def render_erp_lookup() -> None:
-    st.subheader("ERP Part / Vendor Lookup")
+    st.subheader("Sourcing Memory")
     st.caption(
-        "Search approved vendors by part number, revision, description, or vendor. "
-        "Import CSV or Excel exports to refresh the lookup table."
+        "Keep part-to-vendor knowledge locally even if ERP access is limited. "
+        "Import exports when available or maintain records manually."
     )
 
-    records = load_erp_lookup()
+    records = load_part_knowledge()
     metric_col1, metric_col2, metric_col3 = st.columns(3)
-    metric_col1.metric("ERP rows", len(records))
+    metric_col1.metric("Sourcing rows", len(records))
     metric_col2.metric(
         "Unique parts",
         len(
@@ -1643,7 +2215,7 @@ def render_erp_lookup() -> None:
 
     import_col, manual_col = st.columns([1.2, 1.0])
     with import_col:
-        st.markdown("#### Import ERP Export")
+        st.markdown("#### Import Part / Vendor File")
         st.caption(
             "Recommended columns: `part_number`, `revision`, `description`, `vendor_name`, "
             "`vendor_code`, `status`, `lead_time`, `last_price`, `notes`. `.xlsx` works in cloud; "
@@ -1658,7 +2230,7 @@ def render_erp_lookup() -> None:
             try:
                 rows = load_supplier_rows(uploaded_file)
                 st.dataframe(preview_rows_as_table(rows), use_container_width=True, hide_index=True)
-                if st.button("Import ERP Lookup File"):
+                if st.button("Import Sourcing Memory File"):
                     imported_records = []
                     skipped_rows = 0
                     for row in rows:
@@ -1670,28 +2242,32 @@ def render_erp_lookup() -> None:
                     if not imported_records:
                         st.error("No usable part/vendor rows were found in that file.")
                     else:
-                        merged, added, updated = merge_erp_lookup_records(records, imported_records)
-                        save_erp_lookup(merged)
+                        local_records = load_sourcing_memory()
+                        merged, added, updated = merge_erp_lookup_records(local_records, imported_records)
+                        save_sourcing_memory(merged)
                         st.success(
-                            f"Imported ERP lookup rows. Added: {added}. Updated: {updated}. Skipped: {skipped_rows}."
+                            f"Imported sourcing memory rows. Added: {added}. Updated: {updated}. Skipped: {skipped_rows}."
                         )
-                        records = merged
+                        records = load_part_knowledge()
             except Exception as exc:  # noqa: BLE001
-                st.error(f"Could not read that ERP file: {exc}")
+                st.error(f"Could not read that sourcing file: {exc}")
 
     with manual_col:
-        st.markdown("#### Add One Record")
-        with st.form("erp_manual_entry", clear_on_submit=True):
+        st.markdown("#### Add One Sourcing Record")
+        with st.form("sourcing_manual_entry", clear_on_submit=True):
             part_number = st.text_input("Part Number")
             revision = st.text_input("Revision")
             description = st.text_input("Description")
             vendor_name = st.text_input("Vendor Name")
             vendor_code = st.text_input("Vendor Code")
             status = st.selectbox("Status", ["Approved", "Preferred", "Conditional", "Inactive"])
+            preferred_vendor = st.selectbox("Preferred Vendor", ["Yes", "No"], index=0)
             lead_time = st.text_input("Lead Time")
             last_price = st.text_input("Last Price")
             notes = st.text_area("Notes", height=80)
-            add_record = st.form_submit_button("Add ERP Record")
+            quote_notes = st.text_area("Quote Notes", height=80)
+            award_reason = st.text_area("Award Reason", height=80)
+            add_record = st.form_submit_button("Add Sourcing Record")
 
         if add_record:
             cleaned = coerce_erp_lookup_record(
@@ -1702,23 +2278,27 @@ def render_erp_lookup() -> None:
                     "vendor_name": vendor_name,
                     "vendor_code": vendor_code,
                     "status": status,
+                    "preferred_vendor": preferred_vendor,
                     "lead_time": lead_time,
                     "last_price": last_price,
                     "notes": notes,
+                    "quote_notes": quote_notes,
+                    "award_reason": award_reason,
                     "source": "Manual entry",
                 }
             )
             if not cleaned:
                 st.error("Part Number and Vendor Name are required.")
             else:
-                merged, added, updated = merge_erp_lookup_records(records, [cleaned])
-                save_erp_lookup(merged)
+                local_records = load_sourcing_memory()
+                merged, added, updated = merge_erp_lookup_records(local_records, [cleaned])
+                save_sourcing_memory(merged)
                 st.success(
-                    "ERP lookup record saved."
+                    "Sourcing record saved."
                     if added
-                    else f"ERP lookup record updated. Rows updated: {updated}."
+                    else f"Sourcing record updated. Rows updated: {updated}."
                 )
-                records = merged
+                records = load_part_knowledge()
 
     st.divider()
     filter_col1, filter_col2, filter_col3 = st.columns([1.4, 1.0, 0.9])
@@ -1729,12 +2309,17 @@ def render_erp_lookup() -> None:
     vendor_filter = filter_col2.selectbox("Vendor", ["All", *vendor_options])
     status_options = sorted({record.get("status", "") for record in records if record.get("status")})
     status_filter = filter_col3.selectbox("Status", ["All", *status_options])
+    preferred_only = st.checkbox("Show preferred vendors only")
 
     filtered = filter_erp_lookup_records(records, search_text, vendor_filter, status_filter)
+    if preferred_only:
+        filtered = [
+            record for record in filtered if normalize_text_key(record.get("preferred_vendor")) == "yes"
+        ]
     st.dataframe(erp_lookup_table_rows(filtered), use_container_width=True, hide_index=True)
 
     if not filtered:
-        st.info("No ERP lookup rows match those filters yet.")
+        st.info("No sourcing memory rows match those filters yet.")
         return
 
     labels = [
@@ -1744,6 +2329,23 @@ def render_erp_lookup() -> None:
     selected_label = st.selectbox("Select part/vendor record", labels)
     selected_record = filtered[labels.index(selected_label)]
 
+    scorecard = compute_vendor_scorecard(selected_record, load_rfq_history())
+    st.markdown(
+        f"""
+        <div class="memory-card">
+            <div class="card-title">{selected_record.get('vendor_name', '')}</div>
+            <div class="card-subtitle">Part {selected_record.get('part_number', '')} Rev {selected_record.get('revision', '') or '-'} | {selected_record.get('description') or 'No description'}</div>
+            <span class="status-chip">{selected_record.get('status', 'Unknown')}</span>
+            <span class="status-chip">Preferred {selected_record.get('preferred_vendor', 'No')}</span>
+            <span class="status-chip">Quality {scorecard['quality']}/5</span>
+            <span class="status-chip">Response {scorecard['responsiveness']}/5</span>
+            <span class="status-chip">On-time {scorecard['on_time']}/5</span>
+            <span class="status-chip">Price {scorecard['price']}/5</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     detail_col1, detail_col2 = st.columns([1.05, 1.15])
     with detail_col1:
         st.markdown("#### Part Details")
@@ -1751,6 +2353,7 @@ def render_erp_lookup() -> None:
         st.write(f"**Revision:** {selected_record.get('revision') or 'Not listed'}")
         st.write(f"**Description:** {selected_record.get('description') or 'Not listed'}")
         st.write(f"**Status:** {selected_record.get('status') or 'Not listed'}")
+        st.write(f"**Preferred Vendor:** {selected_record.get('preferred_vendor') or 'No'}")
         st.write(f"**Lead Time:** {selected_record.get('lead_time') or 'Not listed'}")
         st.write(f"**Last Price:** {selected_record.get('last_price') or 'Not listed'}")
         st.write(f"**UOM:** {selected_record.get('uom') or 'Not listed'}")
@@ -1766,6 +2369,8 @@ def render_erp_lookup() -> None:
         st.write(f"**Source:** {selected_record.get('source') or 'Not listed'}")
         st.write(f"**Updated:** {selected_record.get('updated_at') or 'Not listed'}")
         st.write(f"**Notes:** {selected_record.get('notes') or 'None'}")
+        st.write(f"**Quote Notes:** {selected_record.get('quote_notes') or 'None'}")
+        st.write(f"**Award Reason:** {selected_record.get('award_reason') or 'None'}")
 
 
 def main() -> None:
@@ -1773,16 +2378,19 @@ def main() -> None:
     inject_styles()
     suppliers = load_suppliers()
     history = load_rfq_history()
-    render_hero(suppliers, history)
+    erp_records = load_part_knowledge()
+    render_hero(suppliers, history, erp_records)
+    render_phone_app_card()
+    render_sourcing_strategy_card()
 
-    build_tab, supplier_tab, erp_tab, history_tab, outlook_tab = st.tabs(
-        ["Build RFQ", "Manage Suppliers", "ERP Lookup", "RFQ History", "Outlook Search"]
+    build_tab, supplier_tab, sourcing_tab, history_tab, outlook_tab = st.tabs(
+        ["Build RFQ", "Manage Suppliers", "Sourcing Memory", "RFQ History", "Outlook Search"]
     )
 
     with supplier_tab:
         render_supplier_manager(suppliers)
 
-    with erp_tab:
+    with sourcing_tab:
         render_erp_lookup()
 
     with history_tab:
@@ -1793,75 +2401,163 @@ def main() -> None:
 
     with build_tab:
         supplier_types = sorted({supplier["type"] for supplier in suppliers})
-
-        with st.sidebar:
-            st.header("Supplier Filter")
+        st.subheader("Build RFQ")
+        filter_col1, filter_col2 = st.columns([1.0, 1.2])
+        with filter_col1:
             selected_type = st.selectbox("Supplier type", supplier_types)
-            subcategory_options = sorted(
-                {
-                    subcategory
-                    for supplier in suppliers
-                    if supplier["type"] == selected_type
-                    for subcategory in supplier.get("subcategories", [])
-                }
-            )
+        subcategory_options = sorted(
+            {
+                subcategory
+                for supplier in suppliers
+                if supplier["type"] == selected_type
+                for subcategory in supplier.get("subcategories", [])
+            }
+        )
+        with filter_col2:
             selected_subcategory = st.selectbox("Sub-category", ["All", *subcategory_options])
-            st.caption("Tip: use `tube` for stock buys and `machining` for secondary operations.")
+        st.caption("Tip: use `tube` for stock buys and `machining` for secondary operations.")
+        st.markdown(
+            """
+            <div class="helper-card">
+                <h4>Workflow</h4>
+                <div>1. Pick the supplier lane and capability.</div>
+                <div>2. Review the supplier summary before drafting.</div>
+                <div>3. Generate the draft, then save or send it from any device.</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        matching_suppliers = filter_suppliers(suppliers, selected_type, selected_subcategory)
+        part_number = st.session_state.get("part_number", "")
+        quote_rows = build_quote_comparison_rows(part_number, history, erp_records)
+        recommendations = build_vendor_recommendations(
+            part_number,
+            matching_suppliers,
+            history,
+            erp_records,
+            selected_subcategory,
+        )
+
+        if not matching_suppliers:
+            st.warning("No suppliers match that combination yet.")
+            st.stop()
+
+        supplier_lookup = {supplier_option_key(item["supplier"]): item for item in recommendations}
+        if not supplier_lookup:
+            supplier_lookup = {
+                supplier_option_key(supplier): {
+                    "supplier": supplier,
+                    "score": supplier_match_score(supplier, selected_subcategory),
+                    "reasons": ["Capability and contact match"],
+                    "history_matches": [],
+                    "erp_matches": [],
+                }
+                for supplier in matching_suppliers
+            }
+
+        if st.session_state["selected_supplier_key"] not in supplier_lookup:
+            st.session_state["selected_supplier_key"] = next(iter(supplier_lookup))
+
+        selected_supplier = supplier_lookup[st.session_state["selected_supplier_key"]]["supplier"]
+        current_record = st.session_state.get("current_rfq_record", {})
+        current_readiness = validate_rfq_inputs(current_record) if current_record else ["Draft not generated yet."]
+        render_step_cards(selected_supplier, [] if not current_record else current_readiness, bool(st.session_state.get("draft_body")))
+
+        main_col, side_col = st.columns([1.9, 1.0])
+
+        with main_col:
             st.markdown(
-                f"""
-                <div class="helper-card">
-                    <h4>Workflow</h4>
-                    <div>1. Pick the supplier lane and capability.</div>
-                    <div>2. Review the supplier summary before drafting.</div>
-                    <div>3. Check RFQ readiness and then generate the email.</div>
+                """
+                <div class="section-ribbon">
+                    <h3>Guided RFQ Workspace</h3>
+                    <p>Use local sourcing memory, supplier capability matches, and RFQ history to build the request without depending on ERP access.</p>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
+            st.markdown("### Step 1: Find Part and Vendor")
+            insight_col1, insight_col2 = st.columns([1.15, 0.85])
+            with insight_col1:
+                if quote_rows:
+                    st.caption("Part intelligence from sourcing memory and RFQ history")
+                    st.dataframe(quote_rows, use_container_width=True, hide_index=True)
+                else:
+                    st.info("No sourcing memory or RFQ history was found yet for this part number.")
+            with insight_col2:
+                st.metric("Matching suppliers", len(matching_suppliers))
+                st.metric("Recommended vendors", len(recommendations))
+                if part_number:
+                    st.caption(f"Working part: {part_number}")
 
-        matching_suppliers = filter_suppliers(suppliers, selected_type, selected_subcategory)
-        left_col, right_col = st.columns([1.05, 1.95])
+            st.markdown("#### Recommended Suppliers")
+            top_recommendations = recommendations[:4] if recommendations else list(supplier_lookup.values())[:4]
+            card_columns = st.columns(2)
+            for index, item in enumerate(top_recommendations):
+                supplier = item["supplier"]
+                with card_columns[index % 2]:
+                    st.markdown(
+                        f"""
+                        <div class="supplier-card">
+                            <h4>{supplier.get("name", "")}</h4>
+                            <div class="supplier-meta">Match score: {item["score"]} | {supplier.get("location") or "Location not listed"}</div>
+                            <div class="supplier-meta">Capabilities: {", ".join(supplier.get("subcategories", [])) or "Not listed"}</div>
+                            <div class="supplier-reasons">{", ".join(item["reasons"][:3])}</div>
+                            <div class="badge-row">
+                                <span class="info-badge">{len(item.get("history_matches", []))} history</span>
+                                <span class="info-badge">{len(item.get("erp_matches", []))} sourcing</span>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                    if st.button(
+                        f"Select {supplier.get('name', '')}",
+                        key=f"select_supplier_{supplier_option_key(supplier)}",
+                    ):
+                        st.session_state["selected_supplier_key"] = supplier_option_key(supplier)
+                        st.rerun()
 
-        with left_col:
-            st.subheader("Supplier")
-            if not matching_suppliers:
-                st.warning("No suppliers match that combination yet.")
-                st.stop()
-
-            st.metric("Matching suppliers", len(matching_suppliers))
-            supplier_summary_rows = build_supplier_summary_rows(matching_suppliers, selected_subcategory)
-            st.dataframe(supplier_summary_rows, use_container_width=True, hide_index=True)
-
-            supplier_labels = [
-                f"{supplier['name']} ({', '.join(supplier['subcategories'])})"
-                for supplier in matching_suppliers
-            ]
-            selected_label = st.selectbox("Choose supplier", supplier_labels)
-            selected_supplier = matching_suppliers[supplier_labels.index(selected_label)]
-            st.caption(
-                f"Selected supplier match score: {supplier_match_score(selected_supplier, selected_subcategory)}"
+            all_options = [
+                supplier_option_key(item["supplier"]) for item in recommendations
+            ] or list(supplier_lookup.keys())
+            selected_key = st.selectbox(
+                "Or choose any matching supplier",
+                all_options,
+                index=all_options.index(st.session_state["selected_supplier_key"]),
+                format_func=lambda key: supplier_lookup[key]["supplier"]["name"],
             )
+            st.session_state["selected_supplier_key"] = selected_key
+            selected_supplier = supplier_lookup[selected_key]["supplier"]
             st.info(format_contact_block(selected_supplier))
 
-            st.subheader("Rough Stock Calculator")
-            st.caption("Steel-tube-style estimate for material planning.")
-            outer_diameter = st.number_input("Outer diameter (in)", min_value=0.0, value=2.0, step=0.125)
-            wall_thickness = st.number_input("Wall thickness (in)", min_value=0.0, value=0.125, step=0.0625)
-            cut_length = st.number_input("Piece length (in)", min_value=0.0, value=12.0, step=0.5)
-            piece_count = st.number_input("Number of pieces", min_value=1, value=10, step=1)
+            shortlist_defaults = [supplier_option_key(item["supplier"]) for item in top_recommendations[:2]]
+            shortlist_keys = st.multiselect(
+                "Shortlist vendors to compare",
+                all_options,
+                default=[key for key in shortlist_defaults if key in all_options],
+                format_func=lambda key: supplier_lookup[key]["supplier"]["name"],
+            )
+            if shortlist_keys:
+                shortlist_part_rows = [
+                    {
+                        "Vendor": supplier_lookup[key]["supplier"].get("name", ""),
+                        "Match": supplier_lookup[key]["score"],
+                        "Capabilities": ", ".join(supplier_lookup[key]["supplier"].get("subcategories", [])),
+                        "Location": supplier_lookup[key]["supplier"].get("location", ""),
+                        "History Records": len(supplier_lookup[key].get("history_matches", [])),
+                        "Sourcing Records": len(supplier_lookup[key].get("erp_matches", [])),
+                    }
+                    for key in shortlist_keys
+                ]
+                st.markdown("#### Shortlist Comparison")
+                st.dataframe(shortlist_part_rows, use_container_width=True, hide_index=True)
 
-            if wall_thickness * 2 > outer_diameter:
-                st.error("Wall thickness cannot be greater than half of the outer diameter.")
-                st.stop()
+            with st.expander("View all matching suppliers"):
+                supplier_summary_rows = build_supplier_summary_rows(matching_suppliers, selected_subcategory)
+                st.dataframe(supplier_summary_rows, use_container_width=True, hide_index=True)
 
-            weight_per_piece = steel_tube_weight_lbs_per_piece(outer_diameter, wall_thickness, cut_length)
-            total_weight = weight_per_piece * piece_count
-            metric_col1, metric_col2 = st.columns(2)
-            metric_col1.metric("Weight per piece", f"{weight_per_piece:.2f} lb")
-            metric_col2.metric("Estimated total", f"{total_weight:.2f} lb")
-
-        with right_col:
-            st.subheader("RFQ Details")
+            st.markdown("### Step 2: Build Request")
             with st.form("rfq_form"):
                 top1, top2 = st.columns(2)
                 top1.text_input("Job / Part Name", key="job_name")
@@ -1895,12 +2591,29 @@ def main() -> None:
 
                 submitted = st.form_submit_button("Generate RFQ Email")
 
+            st.markdown("#### Rough Stock Calculator")
+            calc_col1, calc_col2, calc_col3, calc_col4 = st.columns(4)
+            outer_diameter = calc_col1.number_input("Outer diameter (in)", min_value=0.0, value=2.0, step=0.125)
+            wall_thickness = calc_col2.number_input("Wall thickness (in)", min_value=0.0, value=0.125, step=0.0625)
+            cut_length = calc_col3.number_input("Piece length (in)", min_value=0.0, value=12.0, step=0.5)
+            piece_count = calc_col4.number_input("Number of pieces", min_value=1, value=10, step=1)
+
+            if wall_thickness * 2 > outer_diameter:
+                st.error("Wall thickness cannot be greater than half of the outer diameter.")
+                st.stop()
+
+            weight_per_piece = steel_tube_weight_lbs_per_piece(outer_diameter, wall_thickness, cut_length)
+            total_weight = weight_per_piece * piece_count
+            rough_stock_summary = (
+                f"Tube OD {outer_diameter:.3f} in, wall {wall_thickness:.3f} in, "
+                f"length {cut_length:.3f} in, pieces {piece_count}, "
+                f"estimated {weight_per_piece:.2f} lb each / {total_weight:.2f} lb total."
+            )
+            metric_col1, metric_col2 = st.columns(2)
+            metric_col1.metric("Weight per piece", f"{weight_per_piece:.2f} lb")
+            metric_col2.metric("Estimated total", f"{total_weight:.2f} lb")
+
             if submitted:
-                rough_stock_summary = (
-                    f"Tube OD {outer_diameter:.3f} in, wall {wall_thickness:.3f} in, "
-                    f"length {cut_length:.3f} in, pieces {piece_count}, "
-                    f"estimated {weight_per_piece:.2f} lb each / {total_weight:.2f} lb total."
-                )
                 rfq_details = {
                     "job_name": st.session_state["job_name"],
                     "rfq_number": st.session_state["rfq_number"],
@@ -1941,9 +2654,10 @@ def main() -> None:
                     body,
                 )
 
+            current_record = st.session_state.get("current_rfq_record", {})
             if st.session_state.get("draft_body"):
+                st.markdown("### Step 3: Review and Send")
                 st.success("RFQ draft created.")
-                current_record = st.session_state.get("current_rfq_record", {})
                 readiness_issues = validate_rfq_inputs(current_record) if current_record else []
                 readiness_score = max(0, 100 - (len(readiness_issues) * 12))
                 summary_col1, summary_col2, summary_col3 = st.columns(3)
@@ -1993,6 +2707,10 @@ def main() -> None:
                     file_name=f"{st.session_state['rfq_number']}.json",
                     mime="application/json",
                 )
+                st.caption(
+                    "Phone-friendly path: use `Open in Default Mail App`, `Save RFQ`, and history/search tabs. "
+                    "Outlook desktop actions remain Windows-only."
+                )
 
                 with st.expander("Send directly"):
                     st.markdown("#### Outlook Desktop")
@@ -2036,6 +2754,30 @@ def main() -> None:
                         else:
                             st.error(message)
 
+        with side_col:
+            rough_stock_summary = ""
+            if wall_thickness * 2 <= outer_diameter:
+                rough_stock_summary = (
+                    f"Tube OD {outer_diameter:.3f} in, wall {wall_thickness:.3f} in, "
+                    f"length {cut_length:.3f} in, pieces {piece_count}, "
+                    f"estimated {weight_per_piece:.2f} lb each / {total_weight:.2f} lb total."
+                )
+            render_command_panel(
+                selected_supplier,
+                selected_type,
+                selected_subcategory,
+                rough_stock_summary,
+                current_record,
+                quote_rows,
+            )
+            recommendation = supplier_lookup.get(st.session_state["selected_supplier_key"], {})
+            if recommendation:
+                st.markdown("#### Why This Vendor")
+                for reason in recommendation.get("reasons", []):
+                    st.write(f"- {reason}")
+            if quote_rows:
+                st.markdown("#### Quote Comparison")
+                st.dataframe(quote_rows[:6], use_container_width=True, hide_index=True)
 
 if __name__ == "__main__":
     main()
